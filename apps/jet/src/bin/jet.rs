@@ -1,7 +1,7 @@
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
 use {
-    anyhow::Context,
+    anyhow::{Context, bail},
     clap::{Parser, Subcommand},
     futures::future::FutureExt,
     jsonrpsee::http_client::HttpClientBuilder,
@@ -11,6 +11,7 @@ use {
     solana_keypair::{Keypair, read_keypair},
     solana_pubkey::Pubkey,
     solana_rpc_client::http_sender::HttpSender,
+    solana_signer::Signer,
     std::{
         collections::HashMap,
         fs::{self, OpenOptions},
@@ -37,7 +38,7 @@ use {
         config::{ConfigJet, PrometheusConfig, RpcErrorStrategy, load_config},
         grpc_geyser::{GeyserStreams, GeyserSubscriber},
         grpc_lewis::create_lewis_pipeline,
-        identity::{JetIdentitySyncGroup, JetIdentitySyncMember},
+        identity::{JetIdentitySyncGroup, JetIdentitySyncMember, StaticIdentityUpdater},
         jet_gateway::spawn_jet_gw_listener,
         metrics::{REGISTRY, collect_to_text, jet as metrics},
         rpc::{RpcServer, RpcServerType, rpc_admin::RpcClient},
@@ -57,6 +58,7 @@ use {
         StakeBasedEvictionStrategy, TpuSenderDriverSpawner, TpuSenderSessionContext,
         UpcomingLeaderPredictor,
     },
+    yellowstone_jet_tpu_client::identity::QuicClientIdentity,
     yellowstone_shield_store::PolicyStore,
 };
 
@@ -104,6 +106,11 @@ enum ArgsCommandAdmin {
     },
     /// Reset identity
     ResetIdentityKeypair,
+}
+
+enum JetQuicIdentity {
+    Local(Keypair),
+    Remote(yellowstone_jet_tpu_client::identity::RemoteTlsSignerConfig),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -232,9 +239,10 @@ async fn keep_stake_metrics_up_to_date_task(
 }
 
 async fn run_jet(
-    config: ConfigJet,
+    mut config: ConfigJet,
     prometheus_bind_addr: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
+    config.identity.validate()?;
     let mut tg = JoinSet::default();
     let mut tg_name_map = HashMap::<task::Id, String>::new();
     metrics::init();
@@ -325,7 +333,37 @@ async fn run_jet(
     let (rooted_transactions_rx, rooted_tx_loop_fut) =
         GrpcRootedTxReceiver::new(rooted_tx_geyser_rx);
 
-    let initial_identity = config.identity.keypair.unwrap_or(Keypair::new());
+    let expected_identity = config.identity.expected;
+    let quic_identity = match (
+        config.identity.keypair.take(),
+        config.identity.remote_signer.take(),
+    ) {
+        (Some(keypair), None) => JetQuicIdentity::Local(keypair),
+        (None, None) => JetQuicIdentity::Local(Keypair::new()),
+        (None, Some(remote_signer)) => {
+            if config.jet_gateway.is_some() {
+                bail!("jet_gateway is not supported in remote signer mode");
+            }
+
+            let actual_pubkey = remote_signer
+                .fetch_identity()
+                .await
+                .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                actual_pubkey == remote_signer.pubkey,
+                "configured remote signer pubkey {} does not match signer identity {}",
+                remote_signer.pubkey,
+                actual_pubkey,
+            );
+            JetQuicIdentity::Remote(remote_signer)
+        }
+        _ => unreachable!("identity config validated"),
+    };
+
+    let current_identity = match &quic_identity {
+        JetQuicIdentity::Local(keypair) => keypair.pubkey(),
+        JetQuicIdentity::Remote(config) => config.pubkey,
+    };
 
     let leader_tpu_info_service: Arc<dyn LeaderTpuInfoService + Send + Sync + 'static> =
         Arc::new(OverrideTpuInfoService {
@@ -350,8 +388,13 @@ async fn run_jet(
         identity_updater: gateway_identity_updater,
         driver_tx_sink: gateway_tx_sink,
         driver_join_handle: gateway_join_handle,
-    } = quic_gateway_spawner.spawn(
-        initial_identity.insecure_clone(),
+    } = quic_gateway_spawner.spawn_with_client_identity(
+        match &quic_identity {
+            JetQuicIdentity::Local(keypair) => {
+                QuicClientIdentity::LocalKeypair(keypair.insecure_clone())
+            }
+            JetQuicIdentity::Remote(config) => QuicClientIdentity::RemoteTlsSigner(config.clone()),
+        },
         config.quic.tpu_sender.clone(),
         Arc::new(StakeBasedEvictionStrategy {
             peer_idle_eviction_grace_period: config.quic.connection_idle_eviction_grace,
@@ -420,7 +463,10 @@ async fn run_jet(
     tg_name_map.insert(ah.id(), "transaction_fanout".to_string());
 
     let mut jet_identity_sync_members: Vec<Box<dyn JetIdentitySyncMember + Send + Sync + 'static>> =
-        vec![Box::new(gateway_identity_updater)];
+        match &quic_identity {
+            JetQuicIdentity::Local(_) => vec![Box::new(gateway_identity_updater)],
+            JetQuicIdentity::Remote(_) => Vec::new(),
+        };
 
     let tx_handler = TransactionHandler {
         transaction_sink: scheduler_in,
@@ -443,11 +489,11 @@ async fn run_jet(
                 None
             } else {
                 let jet_gw_config = config_jet_gateway.clone();
-                let expected_identity = config.identity.expected;
-
                 info!("starting jet-gateway listener");
                 let stake_info = stake_info_map.clone();
-                let jet_gw_identity = initial_identity.insecure_clone();
+                let JetQuicIdentity::Local(jet_gw_identity) = &quic_identity else {
+                    unreachable!("remote signer mode already rejected jet_gateway");
+                };
                 let tx_sender = RpcServer::create_solana_like_rpc_server_impl(
                     tx_handler,
                     config.log_invalid_txn,
@@ -458,7 +504,7 @@ async fn run_jet(
                     tx_sender,
                     expected_identity,
                     config.features,
-                    jet_gw_identity,
+                    jet_gw_identity.insecure_clone(),
                     jet_gw_cancellation_token,
                 );
                 jet_identity_sync_members.push(Box::new(jet_gw_identity_updater));
@@ -474,14 +520,32 @@ async fn run_jet(
 
     let mut sigint = signal(SignalKind::interrupt())?;
 
-    let jet_identity_group_syncer =
-        JetIdentitySyncGroup::new(initial_identity, jet_identity_sync_members);
-    let identity_observer = jet_identity_group_syncer.get_identity_watcher();
+    let (jet_identity_updater, identity_observer, identity_updates_allowed): (
+        Box<dyn yellowstone_jet::rpc::rpc_admin::JetIdentityUpdater + Send + 'static>,
+        watch::Receiver<Pubkey>,
+        bool,
+    ) = match quic_identity {
+        JetQuicIdentity::Local(initial_identity) => {
+            let jet_identity_group_syncer =
+                JetIdentitySyncGroup::new(initial_identity, jet_identity_sync_members);
+            let identity_observer = jet_identity_group_syncer.get_identity_watcher();
+            (Box::new(jet_identity_group_syncer), identity_observer, true)
+        }
+        JetQuicIdentity::Remote(_) => {
+            let (_identity_tx, identity_observer) = watch::channel(current_identity);
+            (
+                Box::new(StaticIdentityUpdater::new(current_identity)),
+                identity_observer,
+                false,
+            )
+        }
+    };
     let rpc_admin = RpcServer::new(
         config.listen_admin.bind[0],
         RpcServerType::Admin {
-            jet_identity_updater: Arc::new(Mutex::new(Box::new(jet_identity_group_syncer))),
-            allowed_identity: config.identity.expected,
+            jet_identity_updater: Arc::new(Mutex::new(jet_identity_updater)),
+            allowed_identity: expected_identity,
+            identity_updates_allowed,
             cluster_tpu_info: Arc::new(cluster_tpu_info),
         },
     )

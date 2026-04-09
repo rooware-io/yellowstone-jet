@@ -6,6 +6,7 @@ use {
             TpuSenderIdentityUpdater, TpuSenderResponseCallback, TpuSenderSessionContext,
             TpuSenderTxn, UpcomingLeaderPredictor, ValidatorStakeInfoService,
         },
+        identity::QuicClientIdentity,
     },
     solana_keypair::Keypair,
     std::sync::Arc,
@@ -88,13 +89,40 @@ pub async fn create_base_tpu_client<CB>(
 where
     CB: TpuSenderResponseCallback,
 {
+    create_base_tpu_client_with_identity(
+        config,
+        QuicClientIdentity::LocalKeypair(initial_identity),
+        tpu_info_service,
+        stake_map_service,
+        eviction_strategy,
+        leader_schedule_predictor,
+        callback,
+        txn_capacity,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_base_tpu_client_with_identity<CB>(
+    config: TpuSenderConfig,
+    initial_identity: QuicClientIdentity,
+    tpu_info_service: Arc<dyn LeaderTpuInfoService + Send + Sync>,
+    stake_map_service: Arc<dyn ValidatorStakeInfoService + Send + Sync>,
+    eviction_strategy: Arc<dyn ConnectionEvictionStrategy + Send + Sync>,
+    leader_schedule_predictor: Arc<dyn UpcomingLeaderPredictor + Send + Sync>,
+    callback: Option<CB>,
+    txn_capacity: usize,
+) -> TpuSender
+where
+    CB: TpuSenderResponseCallback,
+{
     let spawner = TpuSenderDriverSpawner {
         stake_info_map: stake_map_service,
         leader_tpu_info_service: tpu_info_service,
         driver_tx_channel_capacity: txn_capacity,
     };
 
-    let session = spawner.spawn(
+    let session = spawner.spawn_with_client_identity(
         initial_identity,
         config,
         eviction_strategy,

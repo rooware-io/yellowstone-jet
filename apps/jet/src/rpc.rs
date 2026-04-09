@@ -31,6 +31,7 @@ pub enum RpcServerType {
     Admin {
         jet_identity_updater: Arc<Mutex<Box<dyn JetIdentityUpdater + Send + 'static>>>,
         allowed_identity: Option<Pubkey>,
+        identity_updates_allowed: bool,
         cluster_tpu_info: Arc<dyn ClusterTpuInfoProvider>,
     },
 
@@ -61,6 +62,7 @@ impl RpcServer {
             RpcServerType::Admin {
                 jet_identity_updater,
                 allowed_identity,
+                identity_updates_allowed,
                 cluster_tpu_info,
             } => {
                 use rpc_admin::{RpcServer, RpcServerImpl};
@@ -107,6 +109,7 @@ impl RpcServer {
                         server.start(
                             RpcServerImpl {
                                 allowed_identity,
+                                identity_updates_allowed,
                                 jet_identity_updater,
                                 cluster_tpu_info,
                             }
@@ -209,6 +212,7 @@ pub mod rpc_admin {
     pub struct RpcServerImpl {
         // pub quic: QuicTxSender,
         pub allowed_identity: Option<Pubkey>,
+        pub identity_updates_allowed: bool,
         pub jet_identity_updater: Arc<Mutex<Box<dyn JetIdentityUpdater + Send + 'static>>>,
         pub cluster_tpu_info: Arc<dyn ClusterTpuInfoProvider>,
     }
@@ -225,6 +229,11 @@ pub mod rpc_admin {
         }
 
         async fn set_identity(&self, keypair_file: String, require_tower: bool) -> RpcResult<()> {
+            if !self.identity_updates_allowed {
+                return Err(invalid_params(
+                    "identity updates are disabled in remote signer mode".to_owned(),
+                ));
+            }
             if require_tower {
                 return Err(invalid_params(
                     "set_identity with require_tower is not supported".to_owned(),
@@ -243,6 +252,11 @@ pub mod rpc_admin {
             identity_keypair: Vec<u8>,
             require_tower: bool,
         ) -> RpcResult<()> {
+            if !self.identity_updates_allowed {
+                return Err(invalid_params(
+                    "identity updates are disabled in remote signer mode".to_owned(),
+                ));
+            }
             if require_tower {
                 return Err(invalid_params(
                     "set_identity_from_bytes with require_tower is not supported".to_owned(),
@@ -257,6 +271,11 @@ pub mod rpc_admin {
         }
 
         async fn reset_identity(&self) -> RpcResult<()> {
+            if !self.identity_updates_allowed {
+                return Err(invalid_params(
+                    "identity updates are disabled in remote signer mode".to_owned(),
+                ));
+            }
             let random_identity = Keypair::new();
             self.jet_identity_updater
                 .lock()

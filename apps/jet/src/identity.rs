@@ -13,6 +13,16 @@ pub struct JetIdentitySyncGroup {
     watcher: tokio::sync::watch::Sender<Pubkey>,
 }
 
+pub struct StaticIdentityUpdater {
+    identity: Pubkey,
+}
+
+impl StaticIdentityUpdater {
+    pub const fn new(identity: Pubkey) -> Self {
+        Self { identity }
+    }
+}
+
 impl JetIdentitySyncGroup {
     pub fn new(
         identity: Keypair,
@@ -75,6 +85,15 @@ impl JetIdentityUpdater for JetIdentitySyncGroup {
 
     fn get_identity(&self) -> Pubkey {
         self.identity.pubkey()
+    }
+}
+
+#[async_trait::async_trait]
+impl JetIdentityUpdater for StaticIdentityUpdater {
+    async fn update_identity(&mut self, _new_identity: Keypair) {}
+
+    fn get_identity(&self) -> Pubkey {
+        self.identity
     }
 }
 

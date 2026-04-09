@@ -1,0 +1,4 @@
+bind: 127.0.0.1:9000
+allow_insecure_http: true
+keypair: /somewhere/identity.json
+x_token: replace-me

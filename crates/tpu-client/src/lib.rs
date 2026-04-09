@@ -49,6 +49,10 @@ pub mod config;
 ///
 pub mod core;
 ///
+/// module for QUIC client identity sources
+///
+pub mod identity;
+///
 /// module for common tpu sender implementation
 ///
 pub mod sender;

@@ -41,7 +41,10 @@
 #[cfg(feature = "prometheus")]
 use crate::prom;
 use {
-    crate::config::{TpuOverrideInfo, TpuPortKind, TpuSenderConfig},
+    crate::{
+        config::{TpuOverrideInfo, TpuPortKind, TpuSenderConfig},
+        identity::{QuicClientIdentity, warn_if_identity_updates_disabled},
+    },
     bytes::Bytes,
     derive_more::Display,
     futures::task::AtomicWaker,
@@ -49,14 +52,13 @@ use {
         ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, TransportConfig, VarInt,
         WriteError, crypto::rustls::QuicClientConfig,
     },
-    rustls::{NamedGroup, crypto::CryptoProvider},
+    rustls::{NamedGroup, client::ResolvesClientCert, crypto::CryptoProvider},
     solana_clock::{DEFAULT_MS_PER_SLOT, NUM_CONSECUTIVE_LEADER_SLOTS},
     solana_keypair::Keypair,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
-    solana_signer::Signer,
     solana_streamer::nonblocking::quic::ALPN_TPU_PROTOCOL_ID,
-    solana_tls_utils::{QuicClientCertificate, SkipServerVerification, new_dummy_x509_certificate},
+    solana_tls_utils::SkipServerVerification,
     std::{
         collections::{BTreeMap, HashMap, HashSet, VecDeque},
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -264,14 +266,14 @@ pub(crate) struct TpuSenderDriver<CB> {
     config: TpuSenderConfig,
 
     ///
-    /// Current certificate set
-    ///
-    client_certificate: Arc<QuicClientCertificate>,
+    /// Current certificate resolver set.
+    client_certificate_resolver: Arc<dyn ResolvesClientCert>,
 
-    ///
-    /// Current set driver identity
-    ///
-    identity: Keypair,
+    /// Current driver identity pubkey.
+    identity_pubkey: Pubkey,
+
+    /// Whether the driver accepts local identity updates.
+    identity_updates_enabled: bool,
 
     ///
     /// Transaction inlet channel : where transaction comes from.
@@ -749,7 +751,7 @@ pub enum TpuSenderResponse {
 ///
 struct ConnectingTask {
     remote_peer_identity: Pubkey,
-    cert: Arc<QuicClientCertificate>,
+    client_certificate_resolver: Arc<dyn ResolvesClientCert>,
     max_idle_timeout: Duration,
     connection_timeout: Duration,
     wait_for_eviction: Option<Arc<Notify>>,
@@ -795,11 +797,7 @@ impl ConnectingTask {
             .expect("Failed to set QUIC client protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(SkipServerVerification::new())
-            .with_client_auth_cert(
-                vec![self.cert.certificate.clone()],
-                self.cert.key.clone_key(),
-            )
-            .expect("Failed to set QUIC client certificates");
+            .with_client_cert_resolver(self.client_certificate_resolver);
         crypto.enable_early_data = true;
         crypto.alpn_protocols = vec![ALPN_TPU_PROTOCOL_ID.to_vec()];
 
@@ -1759,11 +1757,11 @@ where
             None => {
                 // No existing connecting task for the remote peer address, spawn a new one.
                 let endpoint_idx = self.next_endpoint_idx();
-                let cert = Arc::clone(&self.client_certificate);
+                let client_certificate_resolver = Arc::clone(&self.client_certificate_resolver);
                 let max_idle_timeout = self.config.max_idle_timeout;
                 let fut = ConnectingTask {
                     remote_peer_identity,
-                    cert,
+                    client_certificate_resolver,
                     max_idle_timeout,
                     connection_timeout: self.config.connecting_timeout,
                     wait_for_eviction: maybe_wait_for_eviction,
@@ -1771,7 +1769,7 @@ where
                 }
                 .run(remote_peer_addr);
                 let meta = ConnectingMeta {
-                    current_client_identity: self.identity.pubkey(),
+                    current_client_identity: self.identity_pubkey,
                     multiplexed_remote_peer_identity_vec: vec![remote_peer_identity],
                     remote_peer_address: remote_peer_addr,
                     connection_attempt: attempt,
@@ -1973,7 +1971,7 @@ where
             remote_peer: remote_peer_identity,
             remote_peer_addr,
             connection,
-            current_client_identity: self.identity.pubkey(),
+            current_client_identity: self.identity_pubkey,
             incoming_rx: rx,
             output_tx,
             tx_queue: self
@@ -2072,7 +2070,7 @@ where
                 self.connecting_remote_peers_addr
                     .remove(&remote_peer_address);
 
-                if self.identity.pubkey() != current_client_identity {
+                if self.identity_pubkey != current_client_identity {
                     // THIS SHOULD NOT HAPPEN SINCE ON IDENTITY CHANGE WE ABORT ALL CONNECTING TASKS
                     // BUT JUST IN CASE, WE CHECK AGAIN.
                     tracing::warn!(
@@ -2634,6 +2632,11 @@ where
     ///  
     ///
     async fn update_identity(&mut self, new_identity: Keypair, barrier_like: impl Future) {
+        if !self.identity_updates_enabled {
+            tracing::warn!("ignoring identity update for remote tls signer mode");
+            barrier_like.await;
+            return;
+        }
         self.schedule_graceful_drop_all_worker();
         self.connection_map.clear();
         self.orphan_connection_set.clear();
@@ -2650,17 +2653,14 @@ where
         let connecting_meta = std::mem::take(&mut self.connecting_meta);
 
         // Update identity
-        let (certificate, privkey) = new_dummy_x509_certificate(&new_identity);
-        let cert = Arc::new(QuicClientCertificate {
-            certificate,
-            key: privkey,
-        });
-
-        self.client_certificate = cert;
-        self.identity = new_identity;
+        let resolved_identity = QuicClientIdentity::LocalKeypair(new_identity)
+            .into_resolved(Handle::current())
+            .expect("failed to rebuild local quic identity");
+        self.client_certificate_resolver = resolved_identity.cert_resolver;
+        self.identity_pubkey = resolved_identity.pubkey;
         #[cfg(feature = "prometheus")]
         {
-            prom::quic_set_identity(self.identity.pubkey());
+            prom::quic_set_identity(self.identity_pubkey);
         }
 
         barrier_like.await;
@@ -2686,7 +2686,7 @@ where
 
         tracing::trace!(
             "Updated tpu sender driver identity to: {}",
-            self.identity.pubkey()
+            self.identity_pubkey
         );
     }
 
@@ -2914,10 +2914,12 @@ where
     pub async fn run(mut self) {
         #[cfg(feature = "prometheus")]
         {
-            prom::quic_set_identity(self.identity.pubkey());
+            prom::quic_set_identity(self.identity_pubkey);
         }
-        #[allow(unused_mut, dead_code)]
+        #[cfg(feature = "prometheus")]
         let mut last_metric_update = Instant::now();
+        #[cfg(not(feature = "prometheus"))]
+        let _last_metric_update = Instant::now();
         let mut sleep_timer: Option<Pin<Box<Sleep>>> = None;
         loop {
             self.do_eviction_if_required();
@@ -3264,8 +3266,8 @@ impl TpuSenderDriverSpawner {
     where
         CB: TpuSenderResponseCallback,
     {
-        self.spawn_on(
-            identity,
+        self.spawn_with_client_identity_on(
+            QuicClientIdentity::LocalKeypair(identity),
             config,
             eviction_strategy,
             leader_schedule,
@@ -3277,6 +3279,49 @@ impl TpuSenderDriverSpawner {
     pub fn spawn_on<CB>(
         &self,
         identity: Keypair,
+        config: TpuSenderConfig,
+        eviction_strategy: Arc<dyn ConnectionEvictionStrategy + Send + Sync + 'static>,
+        leader_predictor: Arc<dyn UpcomingLeaderPredictor + Send + Sync + 'static>,
+        response_callback: Option<CB>,
+        driver_rt: Handle,
+    ) -> TpuSenderSessionContext
+    where
+        CB: TpuSenderResponseCallback,
+    {
+        self.spawn_with_client_identity_on(
+            QuicClientIdentity::LocalKeypair(identity),
+            config,
+            eviction_strategy,
+            leader_predictor,
+            response_callback,
+            driver_rt,
+        )
+    }
+
+    pub fn spawn_with_client_identity<CB>(
+        &self,
+        identity: QuicClientIdentity,
+        config: TpuSenderConfig,
+        eviction_strategy: Arc<dyn ConnectionEvictionStrategy + Send + Sync + 'static>,
+        leader_schedule: Arc<dyn UpcomingLeaderPredictor + Send + Sync + 'static>,
+        callback_sink: Option<CB>,
+    ) -> TpuSenderSessionContext
+    where
+        CB: TpuSenderResponseCallback,
+    {
+        self.spawn_with_client_identity_on(
+            identity,
+            config,
+            eviction_strategy,
+            leader_schedule,
+            callback_sink,
+            tokio::runtime::Handle::current(),
+        )
+    }
+
+    pub fn spawn_with_client_identity_on<CB>(
+        &self,
+        identity: QuicClientIdentity,
         config: TpuSenderConfig,
         eviction_strategy: Arc<dyn ConnectionEvictionStrategy + Send + Sync + 'static>,
         leader_predictor: Arc<dyn UpcomingLeaderPredictor + Send + Sync + 'static>,
@@ -3303,12 +3348,9 @@ impl TpuSenderDriverSpawner {
 
         let (tx_inlet, tx_outlet) = mpsc::channel(self.driver_tx_channel_capacity);
         let (driver_cnc_tx, driver_cnc_rx) = mpsc::channel(10);
-
-        let (certificate, private_key) = new_dummy_x509_certificate(&identity);
-        let cert = Arc::new(QuicClientCertificate {
-            certificate,
-            key: private_key,
-        });
+        let resolved_identity = identity
+            .into_resolved(driver_rt.clone())
+            .expect("failed to configure quic client identity");
 
         let mut endpoints = vec![];
         for _ in 0..config.num_endpoints.get() {
@@ -3344,13 +3386,14 @@ impl TpuSenderDriverSpawner {
             tx_worker_set: Default::default(),
             active_staked_sorted_remote_peer: Default::default(),
             tx_queues: Default::default(),
-            identity,
             connecting_tasks: JoinSet::new(),
             connecting_meta: Default::default(),
             connecting_remote_peers: Default::default(),
             leader_tpu_info_service: Arc::clone(&self.leader_tpu_info_service),
             config,
-            client_certificate: cert,
+            client_certificate_resolver: Arc::clone(&resolved_identity.cert_resolver),
+            identity_pubkey: resolved_identity.pubkey,
+            identity_updates_enabled: resolved_identity.updates_enabled,
             tx_inlet: tx_outlet,
             response_outlet: response_callback.clone(),
             cnc_rx: driver_cnc_rx,
@@ -3379,6 +3422,7 @@ impl TpuSenderDriverSpawner {
             driver_tx_sink: tx_inlet,
             identity_updater: TpuSenderIdentityUpdater {
                 cnc_tx: driver_cnc_tx,
+                updates_enabled: resolved_identity.updates_enabled,
             },
             driver_join_handle: jh,
         }
@@ -3393,6 +3437,7 @@ pub struct TpuSenderIdentityUpdater {
     /// Command-and-control channel to send command to the QUIC driver
     ///  
     cnc_tx: mpsc::Sender<DriverCommand>,
+    updates_enabled: bool,
 }
 
 ///
@@ -3403,6 +3448,9 @@ impl TpuSenderIdentityUpdater {
     /// Changes the configured identity in the QUIC driver
     ///
     pub async fn update_identity(&mut self, identity: Keypair) {
+        if warn_if_identity_updates_disabled(self.updates_enabled) {
+            return;
+        }
         let shared = UpdateIdentityInner {
             set: AtomicBool::new(false),
             waker: AtomicWaker::new(),
@@ -3438,6 +3486,10 @@ impl TpuSenderIdentityUpdater {
         identity: Keypair,
         barrier: Arc<Barrier>,
     ) {
+        if warn_if_identity_updates_disabled(self.updates_enabled) {
+            barrier.wait().await;
+            return;
+        }
         let cmd = MultiStepIdentitySynchronizationCommand {
             new_identity: identity,
             barrier,
@@ -3509,7 +3561,10 @@ mod test {
     #[tokio::test]
     async fn test_update_identity_fut() {
         let (cnc_tx, mut cnc_rx) = mpsc::channel(10);
-        let mut updater = TpuSenderIdentityUpdater { cnc_tx };
+        let mut updater = TpuSenderIdentityUpdater {
+            cnc_tx,
+            updates_enabled: true,
+        };
 
         let jh = tokio::spawn(async move {
             let DriverCommand::UpdateIdenttiy(UpdateIdentityCommand {

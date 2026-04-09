@@ -15,6 +15,7 @@ Implements the Solana QUIC protocol for sending transactions.
 - Dynamic key loading via getIdentity/setIdentity
 - Support for shield policies to determine eligible leaders for transaction forwarding
 - Support for connecting to Triton's Cascade delivery network
+- Optional remote QUIC TLS signer daemon so Jet can authenticate QUIC handshakes without loading the private key locally
 
 ## Building
 
@@ -31,6 +32,12 @@ yellowstone-jet --config yellowstone.yaml
 ## Config file
 
 A sample configuration file can be found [config.yml](https://github.com/rpcpool/yellowstone-jet/blob/main/apps/jet/config.yml)
+
+### Remote QUIC TLS signer
+
+Jet can use a dedicated remote signer for QUIC TLS client authentication by configuring `identity.remote_signer`
+instead of `identity.keypair`. A sample signer config is provided at [apps/quic-signer/config.yml](apps/quic-signer/config.yml)
+and a sample unit file is provided at [systemd/yellowstone-quic-signer.service](systemd/yellowstone-quic-signer.service).
 
 ### Systemd
 

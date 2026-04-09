@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package quic_signer;
+
+service QuicTlsSigner {
+  rpc GetIdentity(GetIdentityRequest) returns (GetIdentityResponse);
+  rpc SignTlsClientAuth(SignTlsClientAuthRequest) returns (SignTlsClientAuthResponse);
+}
+
+message GetIdentityRequest {}
+
+message GetIdentityResponse { bytes pubkey = 1; }
+
+message SignTlsClientAuthRequest {
+  bytes pubkey = 1;
+  uint32 signature_scheme = 2;
+  bytes message = 3;
+}
+
+message SignTlsClientAuthResponse { bytes signature = 1; }

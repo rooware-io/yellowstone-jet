@@ -15,7 +15,9 @@ use {
         str::FromStr,
     },
     tokio::{fs, time::Duration},
-    yellowstone_jet_tpu_client::{config::TpuSenderConfig, core::DEFAULT_LEADER_DURATION},
+    yellowstone_jet_tpu_client::{
+        config::TpuSenderConfig, core::DEFAULT_LEADER_DURATION, identity::RemoteTlsSignerConfig,
+    },
     yellowstone_shield_store::{
         PolicyStoreConfig, PolicyStoreGrpcConfig, PolicyStoreRpcConfig, ShieldStoreCommitmentLevel,
     },
@@ -125,6 +127,9 @@ pub struct ConfigIdentity {
         deserialize_with = "ConfigIdentity::deserialize_maybe_keypair"
     )]
     pub keypair: Option<Keypair>,
+
+    #[serde(default)]
+    pub remote_signer: Option<RemoteTlsSignerConfig>,
 }
 
 impl ConfigIdentity {
@@ -145,6 +150,15 @@ impl ConfigIdentity {
         match Option::<PathBuf>::deserialize(deserializer)? {
             Some(path) => read_keypair_file(path).map(Some).map_err(de::Error::custom),
             None => Ok(None),
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match (self.keypair.is_some(), self.remote_signer.is_some()) {
+            (true, false) | (false, true) | (false, false) => Ok(()),
+            (true, true) => Err(anyhow::anyhow!(
+                "identity.keypair and identity.remote_signer are mutually exclusive"
+            )),
         }
     }
 }

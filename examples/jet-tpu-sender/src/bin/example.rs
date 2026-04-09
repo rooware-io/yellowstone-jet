@@ -1,26 +1,21 @@
-
 use {
     clap::Parser,
     solana_client::nonblocking::rpc_client::RpcClient,
     solana_commitment_config::CommitmentConfig,
     solana_hash::Hash,
     solana_keypair::{Keypair, Signature},
-    solana_message::{VersionedMessage, v0},
+    solana_message::{v0, VersionedMessage},
     solana_pubkey::Pubkey,
     solana_signer::Signer,
     solana_system_interface::instruction::transfer,
     solana_transaction::versioned::VersionedTransaction,
-    std::{
-        env,
-        path::PathBuf,
-        sync::Arc,
-        vec,
-    },
+    std::{env, path::PathBuf, sync::Arc, vec},
     yellowstone_jet_tpu_client::{
         core::TpuSenderResponse,
+        identity::{QuicClientIdentity, RemoteTlsSignerConfig},
         yellowstone_grpc::sender::{
-            Endpoints, NewYellowstoneTpuSender, YellowstoneTpuSender,
-            create_yellowstone_tpu_sender_with_callback,
+            create_yellowstone_tpu_sender_with_callback_and_identity, Endpoints,
+            NewYellowstoneTpuSender, YellowstoneTpuSender,
         },
     },
 };
@@ -46,10 +41,22 @@ struct Args {
     ///
     #[clap(long)]
     recipient: Option<String>,
+    /// Remote QUIC signer endpoint. If set, TPU QUIC client-auth is delegated to
+    /// the remote signer while transaction signing continues to use `identity`.
+    /// If `remote_signer_pubkey` is omitted, the pubkey is discovered from the
+    /// signer at startup.
+    #[clap(long)]
+    remote_signer_endpoint: Option<String>,
+    /// Expected pubkey of the remote QUIC signer. Optional in discovery mode.
+    #[clap(long)]
+    remote_signer_pubkey: Option<String>,
+    /// Optional X-Token for the remote QUIC signer.
+    #[clap(long)]
+    remote_signer_x_token: Option<String>,
 }
 
 async fn send_lamports(
-    mut tpu_sender: YellowstoneTpuSender,
+    tpu_sender: &mut YellowstoneTpuSender,
     identity: &Keypair,
     recipient: &Pubkey,
     lamports: u64,
@@ -120,7 +127,7 @@ async fn main() {
         },
     };
 
-    let identity = match args.identity {
+    let tx_signer = match args.identity {
         Some(path) => {
             solana_keypair::read_keypair_file(path).expect("Failed to read identity keypair file")
         }
@@ -137,12 +144,68 @@ async fn main() {
         }
     };
 
+    let remote_signer_endpoint = args
+        .remote_signer_endpoint
+        .or_else(|| env::var("REMOTE_SIGNER_ENDPOINT").ok());
+    let remote_signer_pubkey = args
+        .remote_signer_pubkey
+        .or_else(|| env::var("REMOTE_SIGNER_PUBKEY").ok());
+    let remote_signer_x_token = args
+        .remote_signer_x_token
+        .or_else(|| env::var("REMOTE_SIGNER_X_TOKEN").ok());
+
+    let quic_identity = match remote_signer_endpoint {
+        Some(endpoint) => {
+            let pubkey = match remote_signer_pubkey {
+                Some(pubkey) => {
+                    let expected_pubkey = pubkey
+                        .parse()
+                        .expect("Failed to parse remote signer pubkey");
+                    let fetched_pubkey = RemoteTlsSignerConfig::fetch_identity_with_options(
+                        endpoint.clone(),
+                        remote_signer_x_token.clone(),
+                        RemoteTlsSignerConfig::default_connect_timeout(),
+                        RemoteTlsSignerConfig::default_sign_timeout(),
+                    )
+                    .await
+                    .expect("Failed to fetch remote signer identity");
+                    assert_eq!(
+                        fetched_pubkey, expected_pubkey,
+                        "remote signer returned unexpected pubkey"
+                    );
+                    expected_pubkey
+                }
+                None => RemoteTlsSignerConfig::fetch_identity_with_options(
+                    endpoint.clone(),
+                    remote_signer_x_token.clone(),
+                    RemoteTlsSignerConfig::default_connect_timeout(),
+                    RemoteTlsSignerConfig::default_sign_timeout(),
+                )
+                .await
+                .expect("Failed to discover remote signer identity"),
+            };
+
+            let config = RemoteTlsSignerConfig {
+                endpoint,
+                pubkey,
+                x_token: remote_signer_x_token,
+                connect_timeout: RemoteTlsSignerConfig::default_connect_timeout(),
+                sign_timeout: RemoteTlsSignerConfig::default_sign_timeout(),
+            };
+
+            QuicClientIdentity::RemoteTlsSigner(config)
+        }
+        None => QuicClientIdentity::LocalKeypair(tx_signer.insecure_clone()),
+    };
+    let quic_identity_pubkey = quic_identity.pubkey();
+
     let rpc_client = Arc::new(RpcClient::new_with_commitment(
         rpc_endpoint.clone(),
         CommitmentConfig::confirmed(),
     ));
 
-    writeln!(out, "Using identity: {}", identity.pubkey()).expect("writeln");
+    writeln!(out, "Using transaction signer: {}", tx_signer.pubkey()).expect("writeln");
+    writeln!(out, "Using QUIC identity: {}", quic_identity_pubkey).expect("writeln");
     let endpoints = Endpoints {
         rpc: rpc_endpoint,
         grpc: grpc_endpoint,
@@ -151,11 +214,11 @@ async fn main() {
 
     let (callback_tx, mut callback_rx) = tokio::sync::mpsc::unbounded_channel();
     let NewYellowstoneTpuSender {
-        sender,
+        mut sender,
         related_objects_jh: _,
-    } = create_yellowstone_tpu_sender_with_callback(
+    } = create_yellowstone_tpu_sender_with_callback_and_identity(
         Default::default(),
-        identity.insecure_clone(),
+        quic_identity,
         endpoints,
         callback_tx,
     )
@@ -169,20 +232,21 @@ async fn main() {
         .await
         .expect("get_latest_blockhash");
     let signature = send_lamports(
-        sender,
-        &identity,
+        &mut sender,
+        &tx_signer,
         &recipient_pubkey,
         LAMPORTS,
         latest_blockhash,
     )
     .await;
 
-    let TpuSenderResponse::TxSent(resp) = callback_rx
+    let response = callback_rx
         .recv()
         .await
-        .expect("receive tpu sender response")
-    else {
-        panic!("unexpected tpu sender response");
+        .expect("receive tpu sender response");
+    let resp = match response {
+        TpuSenderResponse::TxSent(resp) => resp,
+        other => panic!("unexpected tpu sender response: {other:?}"),
     };
 
     assert!(

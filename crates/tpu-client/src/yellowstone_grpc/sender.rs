@@ -5,6 +5,7 @@ use {
             Nothing, StakeBasedEvictionStrategy, TpuSenderResponse, TpuSenderResponseCallback,
             TpuSenderTxn,
         },
+        identity::QuicClientIdentity,
         rpc::{
             schedule::{
                 ManagedLeaderSchedule, ManagedLeaderScheduleConfig, spawn_managed_leader_schedule,
@@ -13,7 +14,7 @@ use {
             stake::{RpcValidatorStakeInfoServiceConfig, rpc_validator_stake_info_service},
             tpu_info::{RpcClusterTpuQuicInfoServiceConfig, rpc_cluster_tpu_info_service},
         },
-        sender::{TpuSender, create_base_tpu_client},
+        sender::{TpuSender, create_base_tpu_client_with_identity},
         slot::AtomicSlotTracker,
         yellowstone_grpc::{
             schedule::YellowstoneUpcomingLeader,
@@ -747,6 +748,30 @@ pub async fn create_yellowstone_tpu_sender_with_clients<CB>(
 where
     CB: TpuSenderResponseCallback,
 {
+    create_yellowstone_tpu_sender_with_clients_and_identity(
+        config,
+        QuicClientIdentity::LocalKeypair(initial_identity),
+        rpc_client,
+        grpc_client,
+        callback,
+    )
+    .await
+}
+
+/// Creates a Yellowstone TPU sender with an explicit QUIC client identity source.
+///
+/// This allows callers to keep transaction signing separate from the QUIC/TLS client-auth
+/// identity used when opening TPU connections.
+pub async fn create_yellowstone_tpu_sender_with_clients_and_identity<CB>(
+    config: YellowstoneTpuSenderConfig,
+    initial_identity: QuicClientIdentity,
+    rpc_client: Arc<rpc_client::RpcClient>,
+    grpc_client: GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor + Clone + 'static>,
+    callback: Option<CB>,
+) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
+where
+    CB: TpuSenderResponseCallback,
+{
     let (tpu_info_service, tpu_info_service_jh) =
         rpc_cluster_tpu_info_service(Arc::clone(&rpc_client), config.tpu_info).await?;
 
@@ -785,7 +810,7 @@ where
     let tpu_port_kind = config.tpu.tpu_port;
     let tpu_info_service: Arc<dyn crate::core::LeaderTpuInfoService + Send + Sync> =
         Arc::new(tpu_info_service);
-    let base_tpu_sender = create_base_tpu_client(
+    let base_tpu_sender = create_base_tpu_client_with_identity(
         config.tpu,
         initial_identity,
         Arc::clone(&tpu_info_service),
@@ -853,6 +878,25 @@ pub async fn create_yellowstone_tpu_sender_with_callback<CB>(
 where
     CB: TpuSenderResponseCallback,
 {
+    create_yellowstone_tpu_sender_with_callback_and_identity(
+        config,
+        QuicClientIdentity::LocalKeypair(initial_identity),
+        endpoints,
+        callback,
+    )
+    .await
+}
+
+/// Connects to the specified RPC and gRPC endpoints with an explicit QUIC client identity source.
+pub async fn create_yellowstone_tpu_sender_with_callback_and_identity<CB>(
+    config: YellowstoneTpuSenderConfig,
+    initial_identity: QuicClientIdentity,
+    endpoints: Endpoints,
+    callback: CB,
+) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
+where
+    CB: TpuSenderResponseCallback,
+{
     let Endpoints {
         rpc,
         grpc,
@@ -882,7 +926,7 @@ where
 
     tracing::debug!("connected to rpc/grpc endpoints");
 
-    create_yellowstone_tpu_sender_with_clients(
+    create_yellowstone_tpu_sender_with_clients_and_identity(
         config,
         initial_identity,
         rpc_client,
@@ -898,6 +942,20 @@ pub async fn create_yellowstone_tpu_sender(
     endpoints: Endpoints,
 ) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError> {
     create_yellowstone_tpu_sender_with_callback(config, initial_identity, endpoints, Nothing).await
+}
+
+pub async fn create_yellowstone_tpu_sender_with_identity(
+    config: YellowstoneTpuSenderConfig,
+    initial_identity: QuicClientIdentity,
+    endpoints: Endpoints,
+) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError> {
+    create_yellowstone_tpu_sender_with_callback_and_identity(
+        config,
+        initial_identity,
+        endpoints,
+        Nothing,
+    )
+    .await
 }
 
 async fn yellowstone_tpu_deps_overseer(

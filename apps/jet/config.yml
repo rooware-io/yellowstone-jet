@@ -6,8 +6,18 @@ identity:
   # Represents the expected validator pubkey in base58.
   # Do not send transactions if Quic identity doesn't match specified one
   expected: null # 3RY3bvCRoCoSTy5qSNL1ezeGQwt1ufToLSKdmEZZjb4Z
-  # Load specified keypair from file
+  # Load specified keypair from file.
+  # Mutually exclusive with `remote_signer`.
+  # If both are null, Jet will generate a random local identity.
   keypair: null
+  # Remote signer for QUIC TLS client auth.
+  # Mutually exclusive with `keypair`.
+  # remote_signer:
+  #   endpoint: https://signer.example.com:9000
+  #   pubkey: 3RY3bvCRoCoSTy5qSNL1ezeGQwt1ufToLSKdmEZZjb4Z
+  #   x_token: replace-me
+  #   connect_timeout: 3s
+  #   sign_timeout: 1s
 
 # RPC & gRPC for upstream validator
 upstream:
@@ -25,6 +35,8 @@ upstream:
   stake_update_interval: 30s
 
 # jet-gateway endpoints
+# Not supported when `identity.remote_signer` is configured because jet-gateway auth
+# requires general message signing while the remote signer only exposes TLS client-auth signing.
 # jet_gateway:
 #   # Max transactions requested from proxy (every 100ms), by default calculated from stake value
 #   # If set to 0 or null then stake based calculation is used

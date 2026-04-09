@@ -7247,6 +7247,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "yellowstone-jet-quic-signer-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "protobuf-src",
+ "tonic",
+ "tonic-build",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "yellowstone-jet-tpu-client"
 version = "0.3.1"
 dependencies = [
@@ -7303,11 +7316,37 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tonic",
+ "tonic-prost",
  "tracing",
  "tracing-subscriber",
  "yellowstone-grpc-client",
  "yellowstone-grpc-proto",
+ "yellowstone-jet-quic-signer-proto",
  "yellowstone-shield-store",
+]
+
+[[package]]
+name = "yellowstone-quic-signer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "humantime-serde",
+ "serde",
+ "serde_yaml",
+ "solana-keypair",
+ "solana-pubkey 3.0.0",
+ "solana-signature",
+ "solana-signer",
+ "tokio",
+ "tonic",
+ "tonic-health",
+ "tonic-prost",
+ "tracing",
+ "tracing-subscriber",
+ "yellowstone-jet-quic-signer-proto",
+ "yellowstone-jet-tpu-client",
 ]
 
 [[package]]
