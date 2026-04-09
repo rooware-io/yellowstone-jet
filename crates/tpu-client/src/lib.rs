@@ -20,7 +20,7 @@
 //!
 //! ## `YellowstoneTpuSender` : Smart TPU sender implementation
 //!
-//! This crate come with a _smart_ TPU sender implementation: [YellowstoneTpuSender](`crate::yellowstone_grpc::sender::YellowstoneTpuSender`)
+//! This crate come with a _smart_ TPU sender implementation: [YellowstoneTpuSender](`crate::smart_tpu::sender::YellowstoneTpuSender`)
 //!
 //! This sender implementation supports three different sending strategies:
 //!
@@ -37,7 +37,8 @@
 //! # feature-flag supports
 //!
 //! - **prometheus**: Enable prometheus metrics exposition module [`crate::prom`]
-//! - **yellowstone-grpc**: Enable Yellowstone gRPC based TPU sender implementation [`crate::yellowstone_grpc`]
+//! - **yellowstone-grpc**: Enable Yellowstone gRPC slot tracking support for [`crate::yellowstone_grpc`]
+//! - **slot-tracking-ws**: Enable websocket `slotSubscribe` slot tracking support for [`crate::yellowstone_grpc`]
 //! - **bytes** : Enable `bytes` crate based transaction representation support in TPU sender
 //!
 ///
@@ -74,7 +75,18 @@ pub mod rpc;
 pub mod slot;
 
 ///
-/// module to host utility that utilize Yellowstone gRPC services
+/// shared slot-tracker types
 ///
-#[cfg(feature = "yellowstone-grpc")]
+mod slot_tracker;
+
+///
+/// backend-neutral smart TPU sender API
+///
+#[cfg(any(feature = "yellowstone-grpc", feature = "slot-tracking-ws"))]
+pub mod smart_tpu;
+
+///
+/// module to host Yellowstone gRPC-specific utilities
+///
+#[cfg(any(feature = "yellowstone-grpc", feature = "slot-tracking-ws"))]
 pub mod yellowstone_grpc;

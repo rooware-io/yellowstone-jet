@@ -8,7 +8,7 @@ use {
     tracing::level_filters::LevelFilter,
     tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt},
     yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcBuilder},
-    yellowstone_jet_tpu_client::{self, yellowstone_grpc::slot_tracker::YellowstoneSlotTrackerOk},
+    yellowstone_jet_tpu_client::{self, yellowstone_grpc::slot_tracker::SlotTrackerOk},
 };
 
 pub fn setup_tracing() {
@@ -77,7 +77,7 @@ async fn main() {
         .await
         .expect("connect");
 
-    let YellowstoneSlotTrackerOk {
+    let SlotTrackerOk {
         atomic_slot_tracker,
         mut join_handle,
     } = yellowstone_jet_tpu_client::yellowstone_grpc::slot_tracker::atomic_slot_tracker(

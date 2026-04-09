@@ -29,7 +29,7 @@ name = "test-slot-tracker"
 path = "src/bin/test-slot-tracker.rs"
 
 [features]
-default = ["yellowstone-grpc"]
+default = []
 prometheus = ["dep:prometheus"]
 examples = [
     "dep:bincode",
@@ -38,14 +38,14 @@ examples = [
     "dep:solana-hash",
     "dep:solana-system-interface",
     "dep:solana-transaction",
-    "dep:tracing-subscriber",
-    "yellowstone-grpc",
+    "dep:tracing-subscriber"
 ]
 yellowstone-grpc = [
     "dep:solana-rpc-client",
     "dep:yellowstone-grpc-client",
     "dep:yellowstone-grpc-proto",
 ]
+slot-tracking-ws = []
 shield = ["dep:yellowstone-shield-store"]
 intg-testing = []
 
@@ -56,6 +56,7 @@ bincode = { workspace = true, optional = true }
 borsh = { workspace = true }
 bs58 = { workspace = true }
 bytes = { workspace = true }
+cfg-if = { workspace = true }
 clap = { workspace = true, features = ["cargo", "derive", "env"], optional = true }
 derive_more = { workspace = true, features = ["display"] }
 dotenvy = { workspace = true, optional = true }

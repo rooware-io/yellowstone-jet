@@ -16,3 +16,9 @@ pub mod stake;
 /// Submodule for TPU-info related utilities
 ///
 pub mod tpu_info;
+
+///
+/// Submodule for websocket slot-tracker related utilities
+///
+#[cfg(feature = "slot-tracking-ws")]
+pub mod ws_slot_tracker;

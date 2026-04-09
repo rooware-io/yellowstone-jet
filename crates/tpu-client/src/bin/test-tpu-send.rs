@@ -20,7 +20,7 @@ use {
     tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt},
     yellowstone_jet_tpu_client::{
         core::TpuSenderResponse,
-        yellowstone_grpc::sender::{
+        smart_tpu::sender::{
             Endpoints, NewYellowstoneTpuSender, YellowstoneTpuSender,
             create_yellowstone_tpu_sender_with_callback,
         },
@@ -138,8 +138,9 @@ async fn main() {
     writeln!(out, "Using identity: {}", identity.pubkey()).expect("writeln");
     let endpoints = Endpoints {
         rpc: rpc_endpoint,
-        grpc: grpc_endpoint,
+        grpc: Some(grpc_endpoint),
         grpc_x_token,
+        ws: None,
     };
 
     let (callback_tx, mut callback_rx) = tokio::sync::mpsc::unbounded_channel();

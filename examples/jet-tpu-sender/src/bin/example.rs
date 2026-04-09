@@ -1,5 +1,5 @@
 use {
-    clap::Parser,
+    clap::{Parser, ValueEnum},
     solana_client::nonblocking::rpc_client::RpcClient,
     solana_commitment_config::CommitmentConfig,
     solana_hash::Hash,
@@ -13,12 +13,46 @@ use {
     yellowstone_jet_tpu_client::{
         core::TpuSenderResponse,
         identity::{QuicClientIdentity, RemoteTlsSignerConfig},
-        yellowstone_grpc::sender::{
+        smart_tpu::sender::{
             create_yellowstone_tpu_sender_with_callback_and_identity, Endpoints,
-            NewYellowstoneTpuSender, YellowstoneTpuSender,
+            NewYellowstoneTpuSender, SlotTrackingSource, YellowstoneTpuSender,
+            YellowstoneTpuSenderConfig,
         },
     },
 };
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SlotTrackingSourceArg {
+    #[cfg(feature = "yellowstone-grpc")]
+    YellowstoneGrpc,
+    #[cfg(feature = "slot-tracking-ws")]
+    Websocket,
+}
+
+impl Default for SlotTrackingSourceArg {
+    fn default() -> Self {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "yellowstone-grpc")] {
+                Self::YellowstoneGrpc
+            } else if #[cfg(feature = "slot-tracking-ws")] {
+                Self::Websocket
+            } else {
+                compile_error!("example requires either `yellowstone-grpc` or `slot-tracking-ws`");
+            }
+        }
+    }
+}
+
+impl From<SlotTrackingSourceArg> for SlotTrackingSource {
+    fn from(value: SlotTrackingSourceArg) -> Self {
+        match value {
+            #[cfg(feature = "yellowstone-grpc")]
+            SlotTrackingSourceArg::YellowstoneGrpc => SlotTrackingSource::YellowstoneGrpc,
+            #[cfg(feature = "slot-tracking-ws")]
+            SlotTrackingSourceArg::Websocket => SlotTrackingSource::Websocket,
+        }
+    }
+}
 
 #[derive(clap::Parser, Debug)]
 struct Args {
@@ -30,6 +64,12 @@ struct Args {
     rpc: Option<String>,
     #[clap(long, short)]
     grpc: Option<String>,
+    /// Slot tracking backend used for leader prediction.
+    #[clap(long, value_enum, default_value_t = SlotTrackingSourceArg::default())]
+    slot_tracking_source: SlotTrackingSourceArg,
+    /// Optional websocket endpoint for `slotSubscribe`.
+    #[clap(long)]
+    ws: Option<String>,
     /// X-Token for Yellowstone gRPC service
     x_token: Option<String>,
     ///
@@ -110,10 +150,15 @@ async fn main() {
             .expect("RPC_ENDPOINT must be set in dotenv file or environment"),
     };
 
-    let grpc_endpoint = match args.grpc {
-        Some(endpoint) => endpoint,
-        None => env::var("GRPC_ENDPOINT")
-            .expect("GRPC_ENDPOINT must be set in dotenv file or environment"),
+    let grpc_endpoint = match args.slot_tracking_source {
+        #[cfg(feature = "yellowstone-grpc")]
+        SlotTrackingSourceArg::YellowstoneGrpc => Some(match args.grpc {
+            Some(endpoint) => endpoint,
+            None => env::var("GRPC_ENDPOINT")
+                .expect("GRPC_ENDPOINT must be set in dotenv file or environment"),
+        }),
+        #[cfg(feature = "slot-tracking-ws")]
+        SlotTrackingSourceArg::Websocket => None,
     };
 
     let grpc_x_token = match args.x_token {
@@ -126,6 +171,7 @@ async fn main() {
             }
         },
     };
+    let ws_endpoint = args.ws.or_else(|| env::var("WS_ENDPOINT").ok());
 
     let tx_signer = match args.identity {
         Some(path) => {
@@ -206,10 +252,16 @@ async fn main() {
 
     writeln!(out, "Using transaction signer: {}", tx_signer.pubkey()).expect("writeln");
     writeln!(out, "Using QUIC identity: {}", quic_identity_pubkey).expect("writeln");
+    writeln!(out, "Using slot tracking: {:?}", args.slot_tracking_source).expect("writeln");
     let endpoints = Endpoints {
         rpc: rpc_endpoint,
         grpc: grpc_endpoint,
         grpc_x_token,
+        ws: ws_endpoint,
+    };
+    let config = YellowstoneTpuSenderConfig {
+        slot_tracking_source: args.slot_tracking_source.into(),
+        ..Default::default()
     };
 
     let (callback_tx, mut callback_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -217,7 +269,7 @@ async fn main() {
         mut sender,
         related_objects_jh: _,
     } = create_yellowstone_tpu_sender_with_callback_and_identity(
-        Default::default(),
+        config,
         quic_identity,
         endpoints,
         callback_tx,

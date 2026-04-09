@@ -1,8 +1,7 @@
+use futures::Stream;
 use {
     crate::slot::AtomicSlotTracker,
-    futures::Stream,
     std::{collections::HashMap, panic, sync::Arc},
-    tokio::task::JoinHandle,
     tokio_stream::StreamExt,
     yellowstone_grpc_client::{GeyserGrpcClientResult, Interceptor},
     yellowstone_grpc_proto::{
@@ -14,12 +13,10 @@ use {
     },
 };
 
-pub(crate) const SLOT_TRACKER_DM_FILTER_NAME: &str = "jet-tpu-client";
+pub use crate::slot_tracker::SlotTrackerOk;
+pub type YellowstoneSlotTrackerOk = SlotTrackerOk;
 
-pub struct YellowstoneSlotTrackerOk {
-    pub atomic_slot_tracker: Arc<AtomicSlotTracker>,
-    pub join_handle: JoinHandle<()>,
-}
+pub(crate) const SLOT_TRACKER_DM_FILTER_NAME: &str = "jet-tpu-client";
 
 pub(crate) fn get_yellowstone_slot_tracker_subscribe_request() -> SubscribeRequest {
     SubscribeRequest {
@@ -96,7 +93,7 @@ where
 ///
 pub async fn atomic_slot_tracker<I>(
     mut geyser_client: yellowstone_grpc_client::GeyserGrpcClient<I>,
-) -> GeyserGrpcClientResult<Option<YellowstoneSlotTrackerOk>>
+) -> GeyserGrpcClientResult<Option<SlotTrackerOk>>
 where
     I: Interceptor + 'static,
 {
@@ -138,7 +135,7 @@ where
     };
     let jh = tokio::spawn(atomic_slot_tracker_loop(stream, to_drop));
 
-    Ok(Some(YellowstoneSlotTrackerOk {
+    Ok(Some(SlotTrackerOk {
         atomic_slot_tracker: shared,
         join_handle: jh,
     }))
@@ -147,8 +144,9 @@ where
 #[cfg(test)]
 mod tests {
 
+    use super::*;
+
     use {
-        super::*,
         std::time::Duration,
         tokio_stream::wrappers::UnboundedReceiverStream,
         yellowstone_grpc_proto::geyser::{SlotStatus, SubscribeUpdateSlot},

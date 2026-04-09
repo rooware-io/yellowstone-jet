@@ -7269,6 +7269,7 @@ dependencies = [
  "borsh",
  "bs58",
  "bytes",
+ "cfg-if",
  "clap",
  "derive_more",
  "dotenvy",

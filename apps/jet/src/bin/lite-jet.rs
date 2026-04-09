@@ -42,7 +42,7 @@ use {
     },
     yellowstone_jet_tpu_client::{
         core::{TpuSenderResponse, TpuSenderResponseCallback},
-        yellowstone_grpc::sender::{
+        smart_tpu::sender::{
             Endpoints, NewYellowstoneTpuSender, ShieldBlockList, YellowstoneTpuSender,
             create_yellowstone_tpu_sender_with_callback,
         },
@@ -191,8 +191,9 @@ async fn run_jet(
     let (scheduler_in, scheduler_out) = mpsc::unbounded_channel::<Arc<SendTransactionRequest>>();
     let tpu_sender_endpoints = Endpoints {
         rpc: config.upstream.rpc.clone(),
-        grpc: config.upstream.grpc.endpoint.clone(),
+        grpc: Some(config.upstream.grpc.endpoint.clone()),
         grpc_x_token: config.upstream.grpc.x_token.clone(),
+        ws: None,
     };
     #[derive(Clone)]
     struct LoggingCallback;

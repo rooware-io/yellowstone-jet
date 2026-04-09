@@ -3,9 +3,15 @@ name = "example-jet-tpu-client"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["slot-tracking-ws"]
+yellowstone-grpc = ["yellowstone-jet-tpu-client/yellowstone-grpc"]
+slot-tracking-ws = ["yellowstone-jet-tpu-client/slot-tracking-ws"]
+
 [dependencies]
 bincode = "1.3.3"
 clap = { version = "4.5.51", features = ["derive"] }
+cfg-if = "1.0.4"
 dotenvy = "0.15.0"
 futures = "0.3.31"
 thiserror = "2.0.17"
@@ -31,4 +37,4 @@ solana-transaction = "3.0.0"
 solana-transaction-error = "3.0.0"
 
 # Yellowstone
-yellowstone-jet-tpu-client = { path = "../../crates/tpu-client", features = ["yellowstone-grpc"] }
+yellowstone-jet-tpu-client = { path = "../../crates/tpu-client" }

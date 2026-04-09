@@ -12,11 +12,9 @@ use {
     tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt},
     yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcBuilder, GeyserGrpcClient, Interceptor},
     yellowstone_jet_tpu_client::{
-        core::UpcomingLeaderPredictor,
-        rpc::schedule::spawn_managed_leader_schedule,
-        yellowstone_grpc::{
-            schedule::YellowstoneUpcomingLeader, slot_tracker::YellowstoneSlotTrackerOk,
-        },
+        core::UpcomingLeaderPredictor, rpc::schedule::spawn_managed_leader_schedule,
+        smart_tpu::schedule::ManagedScheduleUpcomingLeader,
+        yellowstone_grpc::slot_tracker::SlotTrackerOk,
     },
 };
 
@@ -112,7 +110,7 @@ async fn main() {
             .await
             .expect("spawn_managed_leader_schedule");
 
-    let YellowstoneSlotTrackerOk {
+    let SlotTrackerOk {
         atomic_slot_tracker,
         join_handle: mut slot_tracker_jh,
     } = yellowstone_jet_tpu_client::yellowstone_grpc::slot_tracker::atomic_slot_tracker(
@@ -125,7 +123,7 @@ async fn main() {
     let mut ctrlc = tokio::spawn(tokio::signal::ctrl_c());
 
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(400));
-    let leader_predictor = YellowstoneUpcomingLeader {
+    let leader_predictor = ManagedScheduleUpcomingLeader {
         managed_schedule: managed_leader_schedule.clone(),
         slot_tracker: Arc::clone(&atomic_slot_tracker),
     };

@@ -1,7 +1,7 @@
-//! A Yellowstone-specific UpcomingLeaderPredictor implementation
+//! A managed-schedule UpcomingLeaderPredictor implementation.
 //!
 //! This module provides an implementation of the UpcomingLeaderPredictor trait
-//! tailored for Yellowstone, utilizing gRPC and RPC services to track the current slot
+//! using RPC-managed leader schedule plus an external slot tracker
 //! and predict upcoming leaders.
 //!
 //! # Safety
@@ -23,19 +23,19 @@ use {
 };
 
 ///
-/// A Yellowstone-specific implementation of UpcomingLeaderPredictor
+/// An UpcomingLeaderPredictor backed by a managed leader schedule and current slot tracker.
 ///
 /// # Safety
 ///
 /// This struct is cheaply-cloneable and can be shared between threads.
 ///
 #[derive(Clone)]
-pub struct YellowstoneUpcomingLeader {
+pub struct ManagedScheduleUpcomingLeader {
     pub slot_tracker: Arc<AtomicSlotTracker>,
     pub managed_schedule: ManagedLeaderSchedule,
 }
 
-impl UpcomingLeaderPredictor for YellowstoneUpcomingLeader {
+impl UpcomingLeaderPredictor for ManagedScheduleUpcomingLeader {
     fn try_predict_next_n_leaders(&self, n: usize) -> Vec<Pubkey> {
         let slot = self.slot_tracker.load().expect("load");
         let reminder = slot % 4;
@@ -47,3 +47,5 @@ impl UpcomingLeaderPredictor for YellowstoneUpcomingLeader {
             .collect()
     }
 }
+
+pub type YellowstoneUpcomingLeader = ManagedScheduleUpcomingLeader;

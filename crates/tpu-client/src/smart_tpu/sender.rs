@@ -10,35 +10,37 @@ use {
             schedule::{
                 ManagedLeaderSchedule, ManagedLeaderScheduleConfig, spawn_managed_leader_schedule,
             },
-            solana_rpc_utils::RetryRpcSender,
             stake::{RpcValidatorStakeInfoServiceConfig, rpc_validator_stake_info_service},
             tpu_info::{RpcClusterTpuQuicInfoServiceConfig, rpc_cluster_tpu_info_service},
         },
         sender::{TpuSender, create_base_tpu_client_with_identity},
         slot::AtomicSlotTracker,
-        yellowstone_grpc::{
-            schedule::YellowstoneUpcomingLeader,
-            slot_tracker::{self, YellowstoneSlotTrackerOk},
-        },
+        slot_tracker::SlotTrackerOk,
+        smart_tpu::schedule::ManagedScheduleUpcomingLeader,
     },
     bytes::Bytes,
     derive_more::Display,
     serde::Deserialize,
-    solana_client::{
-        client_error::ClientError, nonblocking::rpc_client, rpc_client::RpcClientConfig,
-    },
+    solana_client::{client_error::ClientError, nonblocking::rpc_client},
     solana_commitment_config::CommitmentConfig,
     solana_keypair::{Keypair, Signature},
     solana_pubkey::Pubkey,
-    solana_rpc_client::http_sender::HttpSender,
     std::{
         collections::{BTreeSet, HashSet},
         fmt,
         sync::Arc,
     },
     tokio::sync::mpsc::UnboundedSender,
-    yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcBuilder, GeyserGrpcClient},
 };
+
+#[cfg(feature = "yellowstone-grpc")]
+use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcBuilder, GeyserGrpcClient};
+
+#[cfg(feature = "slot-tracking-ws")]
+use solana_client::nonblocking::pubsub_client::PubsubClientError;
+
+#[cfg(feature = "yellowstone-grpc")]
+use crate::yellowstone_grpc::slot_tracker;
 
 pub const DEFAULT_TPU_SENDER_CHANNEL_CAPACITY: usize = 100_000;
 
@@ -64,6 +66,11 @@ pub struct YellowstoneTpuSenderConfig {
     ///
     pub stake: RpcValidatorStakeInfoServiceConfig,
     ///
+    /// Backend used to track the current slot for leader prediction.
+    ///
+    #[serde(default)]
+    pub slot_tracking_source: SlotTrackingSource,
+    ///
     /// Capacity of the internal channel used to send transactions to the TPU sender task.
     ///
     pub channel_capacity: usize,
@@ -76,7 +83,31 @@ impl Default for YellowstoneTpuSenderConfig {
             tpu_info: Default::default(),
             schedule: Default::default(),
             stake: Default::default(),
+            slot_tracking_source: Default::default(),
             channel_capacity: DEFAULT_TPU_SENDER_CHANNEL_CAPACITY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotTrackingSource {
+    #[cfg(feature = "yellowstone-grpc")]
+    YellowstoneGrpc,
+    #[cfg(feature = "slot-tracking-ws")]
+    Websocket,
+}
+
+impl Default for SlotTrackingSource {
+    fn default() -> Self {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "yellowstone-grpc")] {
+                Self::YellowstoneGrpc
+            } else if #[cfg(feature = "slot-tracking-ws")] {
+                Self::Websocket
+            } else {
+                compile_error!("smart_tpu::sender requires either `yellowstone-grpc` or `slot-tracking-ws`");
+            }
         }
     }
 }
@@ -94,17 +125,48 @@ pub enum CreateTpuSenderError {
     ///
     /// Error caused by [`yellowstone_grpc_client::GeyserGrpcClient`] API call.
     ///
+    #[cfg(feature = "yellowstone-grpc")]
     #[error(transparent)]
     YellowstoneGrpcError(#[from] yellowstone_grpc_client::GeyserGrpcClientError),
     ///
+    /// Error caused by websocket `slotSubscribe`.
+    ///
+    #[cfg(feature = "slot-tracking-ws")]
+    #[error(transparent)]
+    PubsubClientError(#[from] PubsubClientError),
+    ///
     /// Raised when subscribing to a remote Yellowstone gRPC Subscription ended.
     ///
+    #[cfg(feature = "yellowstone-grpc")]
     #[error("geyser client returned empty slot tracker stream")]
     GeyserSubscriptionEnded,
+    ///
+    /// Raised when subscribing to websocket `slotSubscribe` ended before reporting a slot.
+    ///
+    #[cfg(feature = "slot-tracking-ws")]
+    #[error("websocket slot tracker returned an empty slot stream")]
+    WebsocketSubscriptionEnded,
+    ///
+    /// The endpoint-based constructor needs a gRPC endpoint for Yellowstone slot tracking.
+    ///
+    #[error("grpc endpoint is required when `slot_tracking_source = yellowstone_grpc`")]
+    MissingGrpcEndpoint,
+    ///
+    /// The RPC endpoint could not be converted into a websocket endpoint.
+    ///
+    #[error("could not derive websocket endpoint from rpc endpoint `{0}`")]
+    InvalidRpcWebsocketEndpoint(String),
+    ///
+    /// The client-based Yellowstone constructor only supports Yellowstone gRPC slot tracking.
+    ///
+    #[error(
+        "create_yellowstone_tpu_sender_with_clients only supports yellowstone_grpc slot tracking"
+    )]
+    UnsupportedClientSlotTrackingSource,
 }
 
 ///
-/// A fully-featured _smart_ TPU sender using Yellowstone services.
+/// A fully-featured _smart_ TPU sender using RPC plus a configurable slot tracking backend.
 ///
 /// This tpu-sender is aware of the leader schedule and the current ledger tip.
 ///
@@ -126,8 +188,9 @@ pub enum CreateTpuSenderError {
 ///     my_identity,
 ///     Endpoints {
 ///         rpc: "https://my.rpc.endpoint".to_string(),
-///         grpc: "https://my.grpc.endpoint".to_string(),
+///         grpc: Some("https://my.grpc.endpoint".to_string()),
 ///         grpc_x_token: Some("my-secret".to_string()),
+///         ws: None,
 ///     }
 /// ).await.expect("yellowstone-tpu-sender");
 ///
@@ -221,8 +284,9 @@ pub enum CreateTpuSenderError {
 ///     my_identity,
 ///     Endpoints {
 ///         rpc: "https://my.rpc.endpoint".to_string(),
-///         grpc: "https://my.grpc.endpoint".to_string(),
+///         grpc: Some("https://my.grpc.endpoint".to_string()),
 ///         grpc_x_token: Some("my-secret".to_string()),
+///         ws: None,
 ///     },
 ///     callback_tx,
 /// ).await.expect("yellowstone-tpu-sender");
@@ -272,7 +336,7 @@ pub enum CreateTpuSenderError {
 ///
 /// # `&mut self`
 ///
-/// All methods of this struct take `&mut self` because the internal state of the sender may change due to [update_identity](`crate::yellowstone_grpc::sender::YellowstoneTpuSender::update_identity`) calls.
+/// All methods of this struct take `&mut self` because the internal state of the sender may change due to [update_identity](`crate::smart_tpu::sender::YellowstoneTpuSender::update_identity`) calls.
 /// Updating identity typically requires carefully synchronizing with custom application logic, making `&mut self` appropriate to prevent concurrent usage.
 ///
 /// If you need concurrent access to the sender, consider cloning the sender as it is cheaply-cloneable.
@@ -724,49 +788,11 @@ pub struct NewYellowstoneTpuSender {
     pub related_objects_jh: tokio::task::JoinHandle<()>,
 }
 
-/// Creates a Yellowstone TPU sender with the specified configuration.
-///
-/// # Arguments
-///
-/// * `config` - [`YellowstoneTpuSenderConfig`] for the Yellowstone TPU sender.
-/// * `initial_identity` - The initial identity [`Keypair`] for the TPU sender.
-/// * `rpc_client` - An RPC client [`rpc_client::RpcClient`] to interact with the Solana network.
-/// * `grpc_client` - A gRPC client [`GeyserGrpcClient`] to interact with the Yellowstone Geyser service.
-///
-/// # Returns
-///
-/// A tuple containing the created [`YellowstoneTpuSender`] and a receiver for [`TpuSenderResponse`].
-/// You can drop the receiver if you don't need to handle responses.
-///
-pub async fn create_yellowstone_tpu_sender_with_clients<CB>(
-    config: YellowstoneTpuSenderConfig,
-    initial_identity: Keypair,
-    rpc_client: Arc<rpc_client::RpcClient>,
-    grpc_client: GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor + Clone + 'static>,
-    callback: Option<CB>,
-) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
-where
-    CB: TpuSenderResponseCallback,
-{
-    create_yellowstone_tpu_sender_with_clients_and_identity(
-        config,
-        QuicClientIdentity::LocalKeypair(initial_identity),
-        rpc_client,
-        grpc_client,
-        callback,
-    )
-    .await
-}
-
-/// Creates a Yellowstone TPU sender with an explicit QUIC client identity source.
-///
-/// This allows callers to keep transaction signing separate from the QUIC/TLS client-auth
-/// identity used when opening TPU connections.
-pub async fn create_yellowstone_tpu_sender_with_clients_and_identity<CB>(
+async fn create_yellowstone_tpu_sender_from_components<CB>(
     config: YellowstoneTpuSenderConfig,
     initial_identity: QuicClientIdentity,
     rpc_client: Arc<rpc_client::RpcClient>,
-    grpc_client: GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor + Clone + 'static>,
+    slot_tracker: SlotTrackerOk,
     callback: Option<CB>,
 ) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
 where
@@ -789,12 +815,10 @@ where
 
     tracing::debug!("spawned stake info service");
 
-    let YellowstoneSlotTrackerOk {
+    let SlotTrackerOk {
         atomic_slot_tracker,
         join_handle: slot_tracker_jh,
-    } = slot_tracker::atomic_slot_tracker(grpc_client)
-        .await?
-        .ok_or(CreateTpuSenderError::GeyserSubscriptionEnded)?;
+    } = slot_tracker;
 
     tracing::debug!("spawned slot tracker service");
 
@@ -803,7 +827,7 @@ where
         ..Default::default()
     };
 
-    let leader_predictor = YellowstoneUpcomingLeader {
+    let leader_predictor = ManagedScheduleUpcomingLeader {
         slot_tracker: Arc::clone(&atomic_slot_tracker),
         managed_schedule: managed_leader_schedule.clone(),
     };
@@ -852,20 +876,159 @@ where
     })
 }
 
+#[cfg(feature = "yellowstone-grpc")]
+/// Creates a Yellowstone TPU sender with the specified configuration.
 ///
-/// Endpoints required to connect to Yellowstone services.
+/// # Arguments
+///
+/// * `config` - [`YellowstoneTpuSenderConfig`] for the Yellowstone TPU sender.
+/// * `initial_identity` - The initial identity [`Keypair`] for the TPU sender.
+/// * `rpc_client` - An RPC client [`rpc_client::RpcClient`] to interact with the Solana network.
+/// * `grpc_client` - A gRPC client [`GeyserGrpcClient`] to interact with the Yellowstone Geyser service.
+///
+/// # Returns
+///
+/// A tuple containing the created [`YellowstoneTpuSender`] and a receiver for [`TpuSenderResponse`].
+/// You can drop the receiver if you don't need to handle responses.
+///
+#[cfg(feature = "yellowstone-grpc")]
+pub async fn create_yellowstone_tpu_sender_with_clients<CB>(
+    config: YellowstoneTpuSenderConfig,
+    initial_identity: Keypair,
+    rpc_client: Arc<rpc_client::RpcClient>,
+    grpc_client: GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor + Clone + 'static>,
+    callback: Option<CB>,
+) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
+where
+    CB: TpuSenderResponseCallback,
+{
+    create_yellowstone_tpu_sender_with_clients_and_identity(
+        config,
+        QuicClientIdentity::LocalKeypair(initial_identity),
+        rpc_client,
+        grpc_client,
+        callback,
+    )
+    .await
+}
+
+#[cfg(feature = "yellowstone-grpc")]
+/// Creates a Yellowstone TPU sender with an explicit QUIC client identity source.
+///
+/// This allows callers to keep transaction signing separate from the QUIC/TLS client-auth
+/// identity used when opening TPU connections.
+#[cfg(feature = "yellowstone-grpc")]
+pub async fn create_yellowstone_tpu_sender_with_clients_and_identity<CB>(
+    config: YellowstoneTpuSenderConfig,
+    initial_identity: QuicClientIdentity,
+    rpc_client: Arc<rpc_client::RpcClient>,
+    grpc_client: GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor + Clone + 'static>,
+    callback: Option<CB>,
+) -> Result<NewYellowstoneTpuSender, CreateTpuSenderError>
+where
+    CB: TpuSenderResponseCallback,
+{
+    #[cfg(feature = "slot-tracking-ws")]
+    if matches!(config.slot_tracking_source, SlotTrackingSource::Websocket) {
+        return Err(CreateTpuSenderError::UnsupportedClientSlotTrackingSource);
+    }
+
+    let slot_tracker = slot_tracker::atomic_slot_tracker(grpc_client)
+        .await?
+        .ok_or(CreateTpuSenderError::GeyserSubscriptionEnded)?;
+
+    create_yellowstone_tpu_sender_from_components(
+        config,
+        initial_identity,
+        rpc_client,
+        slot_tracker,
+        callback,
+    )
+    .await
+}
+
+///
+/// Endpoints required to connect to the TPU sender services.
 ///
 pub struct Endpoints {
     /// RPC endpoint URL.
     pub rpc: String,
-    /// gRPC endpoint URL.
-    pub grpc: String,
-    /// Optional X-Token for authentication.
+    /// Optional Yellowstone gRPC endpoint URL.
+    pub grpc: Option<String>,
+    /// Optional X-Token for Yellowstone gRPC authentication.
     pub grpc_x_token: Option<String>,
+    /// Optional websocket endpoint URL for `slotSubscribe`.
+    ///
+    /// When unset and `slot_tracking_source = websocket`, the sender derives it
+    /// from `rpc` by swapping `http://` -> `ws://` or `https://` -> `wss://`.
+    pub ws: Option<String>,
+}
+
+#[cfg(feature = "slot-tracking-ws")]
+fn derive_websocket_endpoint_from_rpc(rpc_endpoint: &str) -> Result<String, CreateTpuSenderError> {
+    if let Some(stripped) = rpc_endpoint.strip_prefix("http://") {
+        return Ok(format!("ws://{stripped}"));
+    }
+    if let Some(stripped) = rpc_endpoint.strip_prefix("https://") {
+        return Ok(format!("wss://{stripped}"));
+    }
+
+    Err(CreateTpuSenderError::InvalidRpcWebsocketEndpoint(
+        rpc_endpoint.to_string(),
+    ))
+}
+
+#[cfg(feature = "yellowstone-grpc")]
+async fn slot_tracker_from_grpc_endpoints(
+    endpoints: &Endpoints,
+) -> Result<SlotTrackerOk, CreateTpuSenderError> {
+    let grpc = endpoints
+        .grpc
+        .clone()
+        .ok_or(CreateTpuSenderError::MissingGrpcEndpoint)?;
+    let grpc_client = GeyserGrpcBuilder::from_shared(grpc)
+        .expect("from_shared")
+        .x_token(endpoints.grpc_x_token.clone())
+        .expect("x-token")
+        .tls_config(ClientTlsConfig::default().with_enabled_roots())
+        .expect("tls_config")
+        .connect()
+        .await
+        .expect("connect");
+
+    slot_tracker::atomic_slot_tracker(grpc_client)
+        .await?
+        .ok_or(CreateTpuSenderError::GeyserSubscriptionEnded)
+}
+
+#[cfg(feature = "slot-tracking-ws")]
+async fn slot_tracker_from_websocket_endpoints(
+    endpoints: &Endpoints,
+) -> Result<SlotTrackerOk, CreateTpuSenderError> {
+    let ws_endpoint = match &endpoints.ws {
+        Some(ws) => ws.clone(),
+        None => derive_websocket_endpoint_from_rpc(&endpoints.rpc)?,
+    };
+
+    crate::rpc::ws_slot_tracker::websocket_atomic_slot_tracker(ws_endpoint)
+        .await?
+        .ok_or(CreateTpuSenderError::WebsocketSubscriptionEnded)
+}
+
+async fn slot_tracker_from_endpoints(
+    slot_tracking_source: SlotTrackingSource,
+    endpoints: &Endpoints,
+) -> Result<SlotTrackerOk, CreateTpuSenderError> {
+    match slot_tracking_source {
+        #[cfg(feature = "yellowstone-grpc")]
+        SlotTrackingSource::YellowstoneGrpc => slot_tracker_from_grpc_endpoints(endpoints).await,
+        #[cfg(feature = "slot-tracking-ws")]
+        SlotTrackingSource::Websocket => slot_tracker_from_websocket_endpoints(endpoints).await,
+    }
 }
 
 ///
-/// Connects to the specified RPC and gRPC endpoints to create a Yellowstone TPU sender.
+/// Connects to the specified RPC and slot-tracking endpoints to create a Yellowstone TPU sender.
 ///
 /// See [`create_yellowstone_tpu_sender_with_clients`] for more details.
 ///
@@ -901,36 +1064,32 @@ where
         rpc,
         grpc,
         grpc_x_token,
+        ws,
     } = endpoints;
 
-    let http_sender = HttpSender::new(rpc);
-    let rpc_sender = RetryRpcSender::new(http_sender, Default::default());
-
-    let rpc_client = Arc::new(rpc_client::RpcClient::new_sender(
-        rpc_sender,
-        RpcClientConfig {
-            commitment_config: CommitmentConfig::confirmed(),
-            ..Default::default()
-        },
+    let rpc_client = Arc::new(rpc_client::RpcClient::new_with_commitment(
+        rpc.clone(),
+        CommitmentConfig::confirmed(),
     ));
 
-    let grpc_client = GeyserGrpcBuilder::from_shared(grpc)
-        .expect("from_shared")
-        .x_token(grpc_x_token)
-        .expect("x-token")
-        .tls_config(ClientTlsConfig::default().with_enabled_roots())
-        .expect("tls_config")
-        .connect()
-        .await
-        .expect("connect");
+    let slot_tracker = slot_tracker_from_endpoints(
+        config.slot_tracking_source,
+        &Endpoints {
+            rpc,
+            grpc,
+            grpc_x_token,
+            ws,
+        },
+    )
+    .await?;
 
-    tracing::debug!("connected to rpc/grpc endpoints");
+    tracing::debug!("connected to rpc and slot tracking endpoints");
 
-    create_yellowstone_tpu_sender_with_clients_and_identity(
+    create_yellowstone_tpu_sender_from_components(
         config,
         initial_identity,
         rpc_client,
-        grpc_client,
+        slot_tracker,
         Some(callback),
     )
     .await
@@ -984,5 +1143,35 @@ async fn yellowstone_tpu_deps_overseer(
 impl TpuSenderResponseCallback for UnboundedSender<TpuSenderResponse> {
     fn call(&self, response: TpuSenderResponse) {
         let _ = self.send(response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "slot-tracking-ws")]
+    #[test]
+    fn derive_websocket_endpoint_from_http_rpc() {
+        let ws = derive_websocket_endpoint_from_rpc("http://localhost:8899").expect("ws");
+        assert_eq!(ws, "ws://localhost:8899");
+    }
+
+    #[cfg(feature = "slot-tracking-ws")]
+    #[test]
+    fn derive_websocket_endpoint_from_https_rpc() {
+        let ws = derive_websocket_endpoint_from_rpc("https://rpc.example.com/path").expect("wss");
+        assert_eq!(ws, "wss://rpc.example.com/path");
+    }
+
+    #[cfg(feature = "slot-tracking-ws")]
+    #[test]
+    fn reject_non_http_rpc_endpoint_for_websocket_derivation() {
+        let err = derive_websocket_endpoint_from_rpc("ftp://rpc.example.com")
+            .expect_err("invalid scheme should fail");
+        assert!(matches!(
+            err,
+            CreateTpuSenderError::InvalidRpcWebsocketEndpoint(_)
+        ));
     }
 }
