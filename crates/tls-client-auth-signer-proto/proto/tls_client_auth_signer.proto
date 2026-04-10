@@ -1,8 +1,8 @@
 syntax = "proto3";
 
-package quic_signer;
+package tls_client_auth_signer;
 
-service QuicTlsSigner {
+service TlsClientAuthSigner {
   rpc GetIdentity(GetIdentityRequest) returns (GetIdentityResponse);
   rpc SignTlsClientAuth(SignTlsClientAuthRequest) returns (SignTlsClientAuthResponse);
 }

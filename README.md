@@ -15,7 +15,7 @@ Implements the Solana QUIC protocol for sending transactions.
 - Dynamic key loading via getIdentity/setIdentity
 - Support for shield policies to determine eligible leaders for transaction forwarding
 - Support for connecting to Triton's Cascade delivery network
-- Optional remote QUIC TLS signer daemon so Jet can authenticate QUIC handshakes without loading the private key locally
+- Optional remote TLS client auth signer daemon so Jet can authenticate QUIC handshakes without loading the private key locally
 
 ## Building
 
@@ -33,11 +33,16 @@ yellowstone-jet --config yellowstone.yaml
 
 A sample configuration file can be found [config.yml](https://github.com/rpcpool/yellowstone-jet/blob/main/apps/jet/config.yml)
 
-### Remote QUIC TLS signer
+### Remote TLS client auth signer
 
-Jet can use a dedicated remote signer for QUIC TLS client authentication by configuring `identity.remote_signer`
-instead of `identity.keypair`. A sample signer config is provided at [apps/quic-signer/config.yml](apps/quic-signer/config.yml)
-and a sample unit file is provided at [systemd/yellowstone-quic-signer.service](systemd/yellowstone-quic-signer.service).
+Jet can use a dedicated remote signer for TLS client authentication by configuring `identity.remote_signer`
+instead of `identity.keypair`. A sample signer config is provided at [apps/tls-client-auth-signer/config.yml](apps/tls-client-auth-signer/config.yml),
+additional documentation is in [apps/tls-client-auth-signer/README.md](apps/tls-client-auth-signer/README.md),
+and a sample unit file is provided at [systemd/yellowstone-tls-client-auth-signer.service](systemd/yellowstone-tls-client-auth-signer.service).
+
+This signer is intentionally narrow: it only signs the TLS 1.3 client `CertificateVerify` message, not arbitrary Solana transaction messages.
+
+The drawback is that delegating this capability still lets that remote service authenticate outbound TLS handshakes as your configured network identity. If that service is compromised or misused, it can impersonate your client to validators or other peers for connection establishment, consume your connection quotas and reputation from its source IP, and generally act as that TLS-authenticated identity even though it still cannot sign Solana transaction messages.
 
 ### Systemd
 

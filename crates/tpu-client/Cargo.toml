@@ -116,5 +116,5 @@ solana-transaction-error = { workspace = true }
 # Yellowstone
 yellowstone-grpc-client = { workspace = true, optional = true }
 yellowstone-grpc-proto = { workspace = true, optional = true }
-yellowstone-jet-quic-signer-proto = { workspace = true }
+yellowstone-jet-tls-client-auth-signer-proto = { workspace = true }
 yellowstone-shield-store = { workspace = true, optional = true }

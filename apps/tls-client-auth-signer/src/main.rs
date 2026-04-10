@@ -12,10 +12,10 @@ use {
         transport::{Identity, Server, ServerTlsConfig},
     },
     tracing::info,
-    yellowstone_jet_quic_signer_proto::quic_signer::{
+    yellowstone_jet_tls_client_auth_signer_proto::tls_client_auth_signer::{
         GetIdentityRequest, GetIdentityResponse, SignTlsClientAuthRequest,
         SignTlsClientAuthResponse,
-        quic_tls_signer_server::{QuicTlsSigner, QuicTlsSignerServer},
+        tls_client_auth_signer_server::{TlsClientAuthSigner, TlsClientAuthSignerServer},
     },
     yellowstone_jet_tpu_client::identity::{
         ED25519_SIGNATURE_SCHEME, TLS13_CLIENT_CERTIFICATE_VERIFY_CONTEXT,
@@ -33,7 +33,7 @@ struct Args {
 }
 
 #[derive(Debug)]
-struct ConfigQuicSigner {
+struct ConfigTlsClientAuthSigner {
     bind: SocketAddr,
     keypair: PathBuf,
     x_token: Option<String>,
@@ -45,14 +45,14 @@ struct ConfigQuicSigner {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum ConfigQuicSignerFile {
-    Flat(ConfigQuicSignerFlat),
-    Legacy(ConfigQuicSignerLegacy),
+enum ConfigTlsClientAuthSignerFile {
+    Flat(ConfigTlsClientAuthSignerFlat),
+    Legacy(ConfigTlsClientAuthSignerLegacy),
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfigQuicSignerFlat {
+struct ConfigTlsClientAuthSignerFlat {
     #[serde(default = "default_bind")]
     bind: SocketAddr,
     keypair: PathBuf,
@@ -67,7 +67,7 @@ struct ConfigQuicSignerFlat {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfigQuicSignerLegacy {
+struct ConfigTlsClientAuthSignerLegacy {
     #[serde(default)]
     tracing: ConfigTracingLegacy,
     listen: ConfigListenLegacy,
@@ -115,8 +115,8 @@ fn default_bind() -> SocketAddr {
     "127.0.0.1:9000".parse().expect("valid default bind")
 }
 
-impl From<ConfigQuicSignerFlat> for ConfigQuicSigner {
-    fn from(config: ConfigQuicSignerFlat) -> Self {
+impl From<ConfigTlsClientAuthSignerFlat> for ConfigTlsClientAuthSigner {
+    fn from(config: ConfigTlsClientAuthSignerFlat) -> Self {
         Self {
             bind: config.bind,
             keypair: config.keypair,
@@ -129,8 +129,8 @@ impl From<ConfigQuicSignerFlat> for ConfigQuicSigner {
     }
 }
 
-impl From<ConfigQuicSignerLegacy> for ConfigQuicSigner {
-    fn from(config: ConfigQuicSignerLegacy) -> Self {
+impl From<ConfigTlsClientAuthSignerLegacy> for ConfigTlsClientAuthSigner {
+    fn from(config: ConfigTlsClientAuthSignerLegacy) -> Self {
         let (tls_cert_pem, tls_key_pem) = match config.listen.tls {
             Some(tls) => (Some(tls.cert_pem), Some(tls.key_pem)),
             None => (None, None),
@@ -148,12 +148,12 @@ impl From<ConfigQuicSignerLegacy> for ConfigQuicSigner {
 }
 
 #[derive(Clone)]
-struct QuicSignerService {
+struct TlsClientAuthSignerService {
     keypair: Arc<Keypair>,
     expected_x_token: Option<AsciiMetadataValue>,
 }
 
-impl QuicSignerService {
+impl TlsClientAuthSignerService {
     fn new(keypair: Keypair, expected_x_token: Option<String>) -> anyhow::Result<Self> {
         let expected_x_token = expected_x_token
             .as_deref()
@@ -181,7 +181,7 @@ impl QuicSignerService {
 }
 
 #[tonic::async_trait]
-impl QuicTlsSigner for QuicSignerService {
+impl TlsClientAuthSigner for TlsClientAuthSignerService {
     async fn get_identity(
         &self,
         request: Request<GetIdentityRequest>,
@@ -269,13 +269,13 @@ fn validate_tls_client_auth_message(message: &[u8]) -> Result<(), Status> {
     Ok(())
 }
 
-fn load_config(path: &PathBuf) -> anyhow::Result<ConfigQuicSigner> {
+fn load_config(path: &PathBuf) -> anyhow::Result<ConfigTlsClientAuthSigner> {
     let bytes = std::fs::read(path).with_context(|| format!("failed to read config {path:?}"))?;
-    let config = serde_yaml::from_slice::<ConfigQuicSignerFile>(&bytes)
+    let config = serde_yaml::from_slice::<ConfigTlsClientAuthSignerFile>(&bytes)
         .context("failed to deserialize config")?;
     Ok(match config {
-        ConfigQuicSignerFile::Flat(config) => config.into(),
-        ConfigQuicSignerFile::Legacy(config) => config.into(),
+        ConfigTlsClientAuthSignerFile::Flat(config) => config.into(),
+        ConfigTlsClientAuthSignerFile::Legacy(config) => config.into(),
     })
 }
 
@@ -292,7 +292,7 @@ fn setup_tracing(json: bool) {
     }
 }
 
-fn validate_config(config: &ConfigQuicSigner) -> anyhow::Result<()> {
+fn validate_config(config: &ConfigTlsClientAuthSigner) -> anyhow::Result<()> {
     match (&config.tls_cert_pem, &config.tls_key_pem) {
         (Some(_), Some(_)) | (None, None) => {}
         _ => bail!("tls_cert_pem and tls_key_pem must be set together"),
@@ -324,7 +324,7 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
     let identity = keypair.pubkey();
-    let service = QuicSignerService::new(keypair, config.x_token)?;
+    let service = TlsClientAuthSignerService::new(keypair, config.x_token)?;
 
     let mut server = Server::builder();
     if let (Some(cert_pem), Some(key_pem)) = (&config.tls_cert_pem, &config.tls_key_pem) {
@@ -342,11 +342,11 @@ async fn main() -> anyhow::Result<()> {
         bind = %config.bind,
         identity = %identity,
         tls = config.tls_cert_pem.is_some(),
-        "starting quic tls signer",
+        "starting tls client auth signer",
     );
 
     server
-        .add_service(QuicTlsSignerServer::new(service))
+        .add_service(TlsClientAuthSignerServer::new(service))
         .serve(config.bind)
         .await?;
 
@@ -423,10 +423,13 @@ allow_insecure_http: true
 keypair: /tmp/stub-identity.json
 x_token: replace-me
 "#;
-        let config = serde_yaml::from_str::<ConfigQuicSignerFile>(yaml).expect("parse config");
+        let config =
+            serde_yaml::from_str::<ConfigTlsClientAuthSignerFile>(yaml).expect("parse config");
         let config = match config {
-            ConfigQuicSignerFile::Flat(config) => ConfigQuicSigner::from(config),
-            ConfigQuicSignerFile::Legacy(config) => ConfigQuicSigner::from(config),
+            ConfigTlsClientAuthSignerFile::Flat(config) => ConfigTlsClientAuthSigner::from(config),
+            ConfigTlsClientAuthSignerFile::Legacy(config) => {
+                ConfigTlsClientAuthSigner::from(config)
+            }
         };
         assert_eq!(config.bind, "127.0.0.1:9000".parse().expect("socket addr"));
         assert_eq!(config.keypair, PathBuf::from("/tmp/stub-identity.json"));
@@ -449,10 +452,13 @@ identity:
 auth:
   x_token: replace-me
 "#;
-        let config = serde_yaml::from_str::<ConfigQuicSignerFile>(yaml).expect("parse config");
+        let config =
+            serde_yaml::from_str::<ConfigTlsClientAuthSignerFile>(yaml).expect("parse config");
         let config = match config {
-            ConfigQuicSignerFile::Flat(config) => ConfigQuicSigner::from(config),
-            ConfigQuicSignerFile::Legacy(config) => ConfigQuicSigner::from(config),
+            ConfigTlsClientAuthSignerFile::Flat(config) => ConfigTlsClientAuthSigner::from(config),
+            ConfigTlsClientAuthSignerFile::Legacy(config) => {
+                ConfigTlsClientAuthSigner::from(config)
+            }
         };
         assert_eq!(config.bind, "127.0.0.1:9000".parse().expect("socket addr"));
         assert_eq!(config.keypair, PathBuf::from("/tmp/stub-identity.json"));

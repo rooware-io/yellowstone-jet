@@ -19,8 +19,9 @@ use {
         transport::{Channel, ClientTlsConfig, Endpoint},
     },
     tracing::warn,
-    yellowstone_jet_quic_signer_proto::quic_signer::{
-        GetIdentityRequest, SignTlsClientAuthRequest, quic_tls_signer_client::QuicTlsSignerClient,
+    yellowstone_jet_tls_client_auth_signer_proto::tls_client_auth_signer::{
+        GetIdentityRequest, SignTlsClientAuthRequest,
+        tls_client_auth_signer_client::TlsClientAuthSignerClient,
     },
 };
 
@@ -221,7 +222,7 @@ impl RemoteTlsSigningKey {
     }
 
     async fn request_signature(&self, message: Vec<u8>) -> Result<Vec<u8>, RustlsError> {
-        let mut client = QuicTlsSignerClient::new(self.channel.clone());
+        let mut client = TlsClientAuthSignerClient::new(self.channel.clone());
         let mut request = Request::new(SignTlsClientAuthRequest {
             pubkey: self.pubkey.to_bytes().to_vec(),
             signature_scheme: ED25519_SIGNATURE_SCHEME,
@@ -270,7 +271,7 @@ impl RemoteTlsSigningKey {
             .connect()
             .await
             .map_err(|error| format!("failed to connect to remote tls signer: {error}"))?;
-        let mut client = QuicTlsSignerClient::new(channel);
+        let mut client = TlsClientAuthSignerClient::new(channel);
         let mut request = Request::new(GetIdentityRequest {});
         if let Some(x_token) = x_token.as_deref() {
             let x_token = AsciiMetadataValue::try_from(x_token)

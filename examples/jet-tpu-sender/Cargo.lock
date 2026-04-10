@@ -6056,7 +6056,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yellowstone-jet-quic-signer-proto"
+name = "yellowstone-jet-tls-client-auth-signer-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -6124,7 +6124,7 @@ dependencies = [
  "tracing",
  "yellowstone-grpc-client",
  "yellowstone-grpc-proto",
- "yellowstone-jet-quic-signer-proto",
+ "yellowstone-jet-tls-client-auth-signer-proto",
 ]
 
 [[package]]

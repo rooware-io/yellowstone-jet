@@ -1,14 +1,14 @@
 [Unit]
-Description=Yellowstone QUIC TLS signer
+Description=Yellowstone TLS client auth signer
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 DynamicUser=yes
-ConfigDirectory=yellowstone-quic-signer
+ConfigDirectory=yellowstone-tls-client-auth-signer
 
-ExecStart=/usr/local/bin/yellowstone-quic-signer --config /etc/yellowstone-quic-signer/config.yml
+ExecStart=/usr/local/bin/yellowstone-tls-client-auth-signer --config /etc/yellowstone-tls-client-auth-signer/config.yml
 
 Environment=RUST_LOG=info
 Restart=always
